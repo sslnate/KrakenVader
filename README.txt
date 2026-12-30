@@ -1,17 +1,11 @@
-# BTC 15-Minute Kalshi Signal Bot (v4)
+# BTC 15-Minute Kalshi Signal Bot — KrakenVader v6
 
-A read-only Streamlit dashboard that polls public market-data endpoints, locks predictions once made, tracks wins/losses over time, and adapts its weights using statistics, time-of-day performance, and chart patterns.
+## What's New in v6
+- **Auto-Pruning Strategy Eliminator:** Tracks individual win/loss accuracy for every indicator/macro feature, chart pattern, and UTC trading hour. Once a strategy hits the minimum sample size (default: 8 settled trades) and falls below the win-rate threshold (default: 38%), the bot automatically disables it (sets feature weight to 0, flags pruned patterns with a caution penalty, or blocks losing UTC hours) and logs the change.
+- **Restore Control:** One-click sidebar button to re-enable pruned strategies at any time without wiping your historical win/loss data.
+- **Global Economy & News Integration (v5):** Pulls live CryptoCompare news sentiment, macro shock alerts (Fed/FOMC/CPI/etc.), Yahoo Finance intraday moves (S&P 500, Nasdaq, DXY, 10Y Yield, Gold), and the Alternative.me Fear & Greed Index.
+- **Full Adaptive Learning:** Online weight updates and historical stats are saved to `bot_learning_history.json`.
 
-## What's New in v4
-
-- **Prediction Lock:** Once a market reaches **≤ 12 minutes remaining** and the bot issues a prediction, that call is **locked** to the market ticker and saved to `bot_learning_history.json`. It will not flip-flop during the rest of the 15-minute window.
-- **Win / Loss Tracker:** Automatically checks settled markets after close (first trying Kalshi's official `result` field, then falling back to spot vs. locked strike) and updates total **Wins**, **Losses**, and **Win Rate**.
-- **Adaptive Learning:** Over time, the bot updates:
-  - **Feature weights** (`ema_trend`, `rsi_bias`, `macd_bias`, `mom_5m`, `mom_15m`, `exchange_agreement`, `strike_distance`) via online updates after every win/loss.
-  - **Time-of-day stats** (UTC hour win rates) that gently adjust confidence once an hour has ≥ 3 settled trades.
-  - **Chart pattern stats** (hammer, shooting star, bullish/bearish engulfing, range breakout/breakdown, staircase trends, volume surges) that adjust confidence once a pattern has ≥ 3 settled trades.
-- **Independent API Routing:** Prediction (default: Coinbase) and Flip/Reversal Indicator (default: Kraken) remain on separate API feeds.
-
-## Important note on cloud hosting
-
-On ephemeral containers (like free Streamlit Cloud restarts), `bot_learning_history.json` resets when the container restarts. For permanent history, run locally or mount a persistent volume.
+## Running Locally
+1. `pip install -r requirements.txt`
+2. `streamlit run app.py`

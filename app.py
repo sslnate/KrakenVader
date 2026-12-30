@@ -1,5 +1,6 @@
 import json
 import os
+import time
 from datetime import datetime, timezone
 from typing import Optional
 
@@ -9,15 +10,11 @@ import requests
 import streamlit as st
 from streamlit_autorefresh import st_autorefresh
 
-st.set_page_config(page_title="KrakenVader — BTC 15m Kalshi Signal Bot (v6)", page_icon="₿", layout="wide")
+st.set_page_config(page_title="KrakenVader — BTC 15m Kalshi Signal Bot", page_icon="₿", layout="wide")
 
 COINBASE = "https://api.exchange.coinbase.com"
 KRAKEN = "https://api.kraken.com/0/public"
 KALSHI = "https://external-api.kalshi.com/trade-api/v2"
-CRYPTOCOMPARE_NEWS = "https://min-api.cryptocompare.com/data/v2/news/"
-FEAR_GREED_API = "https://api.alternative.me/fng/?limit=2"
-YAHOO_CHART = "https://query1.finance.yahoo.com/v8/finance/chart/{symbol}"
-
 TIMEOUT = 8
 MARKET_DURATION_SEC = 15 * 60            # 15-minute Kalshi window
 PREDICTION_LOCK_REMAINING_SEC = 12 * 60  # Unlock when <= 12 minutes remain (3 minutes elapsed)
@@ -33,38 +30,19 @@ DEFAULT_FEATURE_WEIGHTS = {
     "mom_15m": 0.75,
     "exchange_agreement": 0.25,
     "strike_distance": 0.75,
-    # External context weights
-    "news_sentiment": 0.65,
-    "macro_risk_on": 0.70,
-    "fear_greed_bias": 0.30,
-}
-
-# Auto-pruning defaults (eliminates losing strategies automatically)
-DEFAULT_MIN_SAMPLES_PRUNE = 8     # Minimum settled trades before a strategy can be pruned
-DEFAULT_PRUNE_WIN_RATE = 0.38     # Disable strategies with win rate below 38%
-
-# Lightweight financial & macro headline scoring lexicons
-BULLISH_KEYWORDS = {
-    "surge", "rally", "bull", "bullish", "inflow", "inflows", "approved", "approval",
-    "adoption", "breakout", "record high", "all-time high", "ath", "rate cut", "cuts",
-    "dovish", "easing", "buy", "accumulat", "upgrade", "partnership", "soar", "gain",
-    "rebound", "recover", "etf buy", "institutional", "optimism", "boost"
-}
-BEARISH_KEYWORDS = {
-    "crash", "plunge", "bear", "bearish", "outflow", "outflows", "reject", "lawsuit",
-    "sue", "sec charge", "hack", "exploit", "drain", "ban", "crackdown", "tariff",
-    "rate hike", "hawkish", "inflation hot", "selloff", "sell-off", "liquidation",
-    "liquidated", "dump", "drop", "tumble", "panic", "default", "bankrupt", "recession",
-    "war", "missile", "sanction", "investigation", "fraud", "fud"
-}
-MACRO_SHOCK_KEYWORDS = {
-    "fomc", "powell", "fed ", "federal reserve", "cpi", "inflation", "nonfarm", "nfp",
-    "payroll", "interest rate", "rate decision", "tariff", "recession", "war", "default",
-    "treasury", "sec ", "etf decision", "jobs report", "gdp", "ppi"
 }
 
 st.markdown("""
 <style>
+.block-container {padding-top: 1.2rem; padding-bottom: 2rem;}
+.metric-card {background: rgba(128,128,128,.10); padding: 14px; border-radius: 12px;}
+.small-muted {color: #888; font-size: .85rem;}
+</style>
+""", unsafe_allow_html=True)
+
+st.markdown("""
+<style>
+/* Phone-first layout refinements */
 .block-container {max-width: 1100px; padding: 1rem 1rem 2rem 1rem;}
 [data-testid="stMetric"] {background: rgba(128,128,128,.09); padding: 12px; border-radius: 12px;}
 [data-testid="stMetricValue"] {font-size: clamp(1.15rem, 5vw, 2rem);}
@@ -84,16 +62,11 @@ div[data-testid="stDataFrame"] {font-size: .82rem;}
 
 
 # ---------------------------------------------------------------------------
-# Persistent Learning, Strategy Stats & Auto-Pruning Store
+# Persistent Learning & Prediction-Lock Store
 # ---------------------------------------------------------------------------
 def default_state():
     return {
         "weights": dict(DEFAULT_FEATURE_WEIGHTS),
-        "feature_stats": {k: {"wins": 0, "losses": 0} for k in DEFAULT_FEATURE_WEIGHTS},
-        "disabled_features": [],    # Features auto-pruned for poor win rate
-        "disabled_patterns": [],    # Chart patterns auto-pruned / marked avoid
-        "disabled_hours": [],       # UTC hours auto-blocked due to low win rate
-        "pruning_log": [],          # Log of when/why strategies were removed or restored
         "wins": 0,
         "losses": 0,
         "pushes": 0,
@@ -111,14 +84,10 @@ def load_state():
                 data = json.load(f)
             base = default_state()
             base.update(data)
+            # Ensure all default weight keys exist
             merged_w = dict(DEFAULT_FEATURE_WEIGHTS)
             merged_w.update(base.get("weights", {}))
             base["weights"] = merged_w
-            fs = {k: {"wins": 0, "losses": 0} for k in DEFAULT_FEATURE_WEIGHTS}
-            fs.update(base.get("feature_stats", {}))
-            base["feature_stats"] = fs
-            for key in ("disabled_features", "disabled_patterns", "disabled_hours", "pruning_log"):
-                base.setdefault(key, [])
             return base
         except Exception:
             pass
@@ -139,95 +108,16 @@ def reset_state():
     return fresh
 
 
-def restore_pruned_strategies(state):
-    """Manually re-enable all pruned features, patterns, and hours while keeping history."""
-    state["disabled_features"] = []
-    state["disabled_patterns"] = []
-    state["disabled_hours"] = []
-    state["pruning_log"].append({
-        "time": datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC"),
-        "action": "RESTORED ALL",
-        "target": "All pruned features, patterns, and UTC hours re-enabled manually",
-    })
-    state["pruning_log"] = state["pruning_log"][-50:]
-    save_state(state)
-    return state
-
-
-def run_strategy_pruning(state, min_samples: int, prune_wr: float, now_utc: datetime):
-    """Automatically disable features, patterns, and UTC hours that consistently underperform."""
-    ts = now_utc.strftime("%Y-%m-%d %H:%M UTC")
-    changed = False
-
-    # 1) Prune failing indicator/macro features
-    active_features = [k for k in DEFAULT_FEATURE_WEIGHTS if k not in state["disabled_features"]]
-    for feat, stat in state.get("feature_stats", {}).items():
-        tot = stat["wins"] + stat["losses"]
-        if tot < min_samples:
-            continue
-        wr = stat["wins"] / tot
-        # Never prune below 3 active features so the bot always has a core signal
-        if wr < prune_wr and feat not in state["disabled_features"] and len(active_features) > 3:
-            state["disabled_features"].append(feat)
-            active_features.remove(feat)
-            state["weights"][feat] = 0.0
-            state["pruning_log"].append({
-                "time": ts,
-                "action": "PRUNED FEATURE",
-                "target": f"{feat} ({wr*100:.1f}% WR over {tot} trades)",
-            })
-            changed = True
-
-    # 2) Prune failing chart patterns (triggers caution penalty & skips trusting them)
-    for pat, stat in state.get("pattern_stats", {}).items():
-        tot = stat["wins"] + stat["losses"]
-        if tot < min_samples:
-            continue
-        wr = stat["wins"] / tot
-        if wr < prune_wr and pat not in state["disabled_patterns"]:
-            state["disabled_patterns"].append(pat)
-            state["pruning_log"].append({
-                "time": ts,
-                "action": "PRUNED PATTERN",
-                "target": f"{pat} ({wr*100:.1f}% WR over {tot} trades)",
-            })
-            changed = True
-
-    # 3) Block failing UTC trading hours
-    for hk, stat in state.get("hourly_stats", {}).items():
-        tot = stat["wins"] + stat["losses"]
-        if tot < min_samples:
-            continue
-        wr = stat["wins"] / tot
-        if wr < prune_wr and hk not in state["disabled_hours"]:
-            state["disabled_hours"].append(hk)
-            state["pruning_log"].append({
-                "time": ts,
-                "action": "BLOCKED HOUR",
-                "target": f"{hk}:00 UTC ({wr*100:.1f}% WR over {tot} trades)",
-            })
-            changed = True
-
-    if changed:
-        state["pruning_log"] = state["pruning_log"][-50:]
-    return changed
-
-
 # ---------------------------------------------------------------------------
-# HTTP Helper
+# Market Data Fetchers
 # ---------------------------------------------------------------------------
-def get_json(url, params=None, headers=None):
-    hdrs = {"User-Agent": "BTC-Kalshi-Signal-Bot/6.0"}
-    if headers:
-        hdrs.update(headers)
-    r = requests.get(url, params=params, timeout=TIMEOUT, headers=hdrs)
+def get_json(url, params=None):
+    r = requests.get(url, params=params, timeout=TIMEOUT,
+                     headers={"User-Agent": "BTC-Kalshi-Signal-Bot/2.0"})
     r.raise_for_status()
     return r.json()
 
 
-# ---------------------------------------------------------------------------
-# Crypto Market Data Fetchers
-# ---------------------------------------------------------------------------
 @st.cache_data(ttl=8, show_spinner=False)
 def get_coinbase_candles():
     data = get_json(f"{COINBASE}/products/BTC-USD/candles", {"granularity": 60})
@@ -275,143 +165,12 @@ def get_kalshi_markets():
 
 
 def fetch_kalshi_market_by_ticker(ticker: str):
+    """Fetch a single Kalshi market (used to check settlement after close)."""
     try:
         payload = get_json(f"{KALSHI}/markets/{ticker}")
         return payload.get("market", payload)
     except Exception:
         return None
-
-
-# ---------------------------------------------------------------------------
-# External Data Fetchers: News, Macro Economy & Sentiment
-# ---------------------------------------------------------------------------
-@st.cache_data(ttl=120, show_spinner=False)
-def get_news_context():
-    try:
-        payload = get_json(CRYPTOCOMPARE_NEWS, {"lang": "EN", "categories": "BTC,Regulation,Market"})
-        articles = payload.get("Data", [])[:15]
-    except Exception:
-        return {
-            "score": 0.0,
-            "label": "Unavailable",
-            "macro_shock": False,
-            "shock_hits": [],
-            "headlines": [],
-        }
-
-    now_ts = datetime.now(timezone.utc).timestamp()
-    weighted_sum = 0.0
-    total_w = 0.0
-    shock_hits = []
-    headlines = []
-
-    for art in articles:
-        title = str(art.get("title", "")).strip()
-        body = str(art.get("body", ""))[:240]
-        pub_ts = float(art.get("published_on", now_ts))
-        age_hours = max(0.05, (now_ts - pub_ts) / 3600.0)
-        recency_w = float(np.exp(-age_hours / 4.0))
-
-        text_l = f"{title} {body}".lower()
-        bull_hits = sum(1 for kw in BULLISH_KEYWORDS if kw in text_l)
-        bear_hits = sum(1 for kw in BEARISH_KEYWORDS if kw in text_l)
-
-        art_sent = 0.0
-        if bull_hits + bear_hits > 0:
-            art_sent = (bull_hits - bear_hits) / (bull_hits + bear_hits)
-
-        is_shock = any(kw in title.lower() for kw in MACRO_SHOCK_KEYWORDS)
-        if is_shock and age_hours <= 3.0:
-            shock_hits.append(title)
-
-        weighted_sum += art_sent * recency_w
-        total_w += recency_w
-
-        headlines.append({
-            "title": title,
-            "source": art.get("source_info", {}).get("name", art.get("source", "")),
-            "age_min": int(round(age_hours * 60)),
-            "sentiment": round(art_sent, 2),
-            "macro_flag": is_shock,
-            "url": art.get("url", ""),
-        })
-
-    score = float(np.clip(weighted_sum / total_w, -1.0, 1.0)) if total_w > 0 else 0.0
-    label = "Bullish" if score >= 0.20 else ("Bearish" if score <= -0.20 else "Neutral")
-
-    return {
-        "score": round(score, 3),
-        "label": label,
-        "macro_shock": len(shock_hits) > 0,
-        "shock_hits": shock_hits[:3],
-        "headlines": headlines[:8],
-    }
-
-
-def _fetch_yahoo_pct_change(symbol: str):
-    try:
-        data = get_json(
-            YAHOO_CHART.format(symbol=symbol),
-            params={"range": "1d", "interval": "5m"},
-            headers={"User-Agent": "Mozilla/5.0"},
-        )
-        res = data.get("chart", {}).get("result", [])
-        if not res:
-            return None
-        meta = res[0].get("meta", {})
-        price = meta.get("regularMarketPrice")
-        prev_close = meta.get("chartPreviousClose") or meta.get("previousClose")
-        if price is None or not prev_close:
-            return None
-        pct = ((float(price) - float(prev_close)) / float(prev_close)) * 100.0
-        closes = res[0].get("indicators", {}).get("quote", [{}])[0].get("close", [])
-        closes = [c for c in closes if c is not None]
-        pct_15m = 0.0
-        if len(closes) >= 4 and closes[-4]:
-            pct_15m = ((float(closes[-1]) - float(closes[-4])) / float(closes[-4])) * 100.0
-        return {"price": float(price), "day_pct": round(pct, 3), "pct_15m": round(pct_15m, 3)}
-    except Exception:
-        return None
-
-
-@st.cache_data(ttl=60, show_spinner=False)
-def get_macro_context():
-    symbols = {
-        "sp500": "^GSPC",
-        "nasdaq": "^IXIC",
-        "dxy": "DX-Y.NYB",
-        "tnx": "^TNX",
-        "gold": "GC=F",
-    }
-    data = {k: _fetch_yahoo_pct_change(sym) for k, sym in symbols.items()}
-
-    components = []
-    if data["nasdaq"]:
-        components.append(np.clip(data["nasdaq"]["day_pct"] / 1.5, -1.0, 1.0) * 0.45)
-        components.append(np.clip(data["nasdaq"]["pct_15m"] / 0.25, -1.0, 1.0) * 0.25)
-    if data["sp500"]:
-        components.append(np.clip(data["sp500"]["day_pct"] / 1.2, -1.0, 1.0) * 0.30)
-    if data["dxy"]:
-        components.append(-np.clip(data["dxy"]["day_pct"] / 0.5, -1.0, 1.0) * 0.50)
-    if data["tnx"]:
-        components.append(-np.clip(data["tnx"]["day_pct"] / 3.0, -1.0, 1.0) * 0.20)
-
-    macro_score = float(np.clip(sum(components), -1.0, 1.0)) if components else 0.0
-    label = "Risk-On (Tailwind)" if macro_score >= 0.20 else ("Risk-Off (Headwind)" if macro_score <= -0.20 else "Mixed / Neutral")
-    return {"score": round(macro_score, 3), "label": label, "markets": data}
-
-
-@st.cache_data(ttl=300, show_spinner=False)
-def get_fear_greed_index():
-    try:
-        payload = get_json(FEAR_GREED_API)
-        item = payload.get("data", [{}])[0]
-        val = int(item.get("value", 50))
-        cls = str(item.get("value_classification", "Neutral"))
-        vote = float(np.clip((val - 50) / 50.0, -1.0, 1.0))
-        return {"value": val, "label": cls, "vote": round(vote, 3)}
-    except Exception:
-        return {"value": 50, "label": "Unavailable", "vote": 0.0}
 
 
 # ---------------------------------------------------------------------------
@@ -440,6 +199,7 @@ def add_indicators(df):
 
 
 def detect_chart_patterns(df) -> list:
+    """Identify simple candle/structure chart patterns from recent 1m bars."""
     if len(df) < 12:
         return ["insufficient_data"]
     patterns = []
@@ -448,6 +208,7 @@ def detect_chart_patterns(df) -> list:
     prev = tail.iloc[-2]
     prev5 = tail.iloc[-6:-1]
 
+    # Candle body/wick ratios
     rng = max(1e-9, float(last["high"] - last["low"]))
     body = float(last["close"] - last["open"])
     upper_wick = float(last["high"] - max(last["open"], last["close"]))
@@ -458,12 +219,14 @@ def detect_chart_patterns(df) -> list:
     if upper_wick > abs(body) * 1.8 and upper_wick / rng > 0.5:
         patterns.append("shooting_star_bearish_wick")
 
+    # Engulfing
     prev_body = float(prev["close"] - prev["open"])
     if body > 0 and prev_body < 0 and last["close"] > prev["open"] and last["open"] < prev["close"]:
         patterns.append("bullish_engulfing")
     elif body < 0 and prev_body > 0 and last["close"] < prev["open"] and last["open"] > prev["close"]:
         patterns.append("bearish_engulfing")
 
+    # Breakout / breakdown vs prior 5-bar range
     prior_high = float(prev5["high"].max())
     prior_low = float(prev5["low"].min())
     if last["close"] > prior_high:
@@ -471,6 +234,7 @@ def detect_chart_patterns(df) -> list:
     elif last["close"] < prior_low:
         patterns.append("range_breakdown_down")
 
+    # Higher highs / lower lows
     highs = tail["high"].tail(4).values
     lows = tail["low"].tail(4).values
     if highs[-1] > highs[-2] > highs[-3] and lows[-1] > lows[-2] > lows[-3]:
@@ -478,6 +242,7 @@ def detect_chart_patterns(df) -> list:
     elif highs[-1] < highs[-2] < highs[-3] and lows[-1] < lows[-2] < lows[-3]:
         patterns.append("downtrend_staircase")
 
+    # Volume spike
     vr = last.get("volume_ratio", np.nan)
     if pd.notna(vr) and float(vr) >= 1.6:
         patterns.append("high_volume_surge")
@@ -548,6 +313,7 @@ def format_duration(seconds: float) -> str:
 # Flip / Reversal Engine (Independent API)
 # ---------------------------------------------------------------------------
 def detect_reversal(df, price: float, strike: Optional[float]):
+    """Flip indicator engine (runs on its own API feed, e.g. Kraken)."""
     if len(df) < 6:
         return "NONE", 0, []
 
@@ -616,106 +382,83 @@ def detect_reversal(df, price: float, strike: Optional[float]):
 
 
 # ---------------------------------------------------------------------------
-# Adaptive Prediction Engine (Auto-Prunes Failing Features/Patterns/Hours)
+# Adaptive Prediction Engine (Uses Learned Weights, Time & Pattern Stats)
 # ---------------------------------------------------------------------------
-def score_signal(
-    df, price, strike, cb_price, kr_price, state, now_utc,
-    news_ctx, macro_ctx, fng_ctx, use_external=True
-):
+def score_signal(df, price, strike, cb_price, kr_price, state, now_utc):
+    """Prediction engine using learned feature weights, time-of-day stats, and chart patterns."""
     w = state["weights"]
-    disabled_f = set(state.get("disabled_features", []))
-    disabled_p = set(state.get("disabled_patterns", []))
-    disabled_h = set(state.get("disabled_hours", []))
-
     last = df.iloc[-1]
     score = 0.0
     reasons = []
+    # Record normalized directional votes (+1 / -1 / scaled) so the learner can update weights
     features = {}
 
-    def apply_feature(name: str, vote: float, desc: str):
-        nonlocal score
-        features[name] = float(vote)
-        if name in disabled_f:
-            reasons.append(f"🚫 {desc} [PRUNED — ignored]")
-            return
-        weight = float(w.get(name, 0.0))
-        score += vote * weight
-        reasons.append(f"{desc} (w={weight:.2f})")
-
-    # 1. Chart Technicals
     ema_vote = 1.0 if last["ema9"] > last["ema21"] else -1.0
-    apply_feature("ema_trend", ema_vote, f"1m EMA9 {'above' if ema_vote > 0 else 'below'} EMA21")
+    features["ema_trend"] = ema_vote
+    score += ema_vote * w["ema_trend"]
+    reasons.append(f"1m EMA9 {'above' if ema_vote > 0 else 'below'} EMA21 (w={w['ema_trend']:.2f})")
 
     rsi = float(last["rsi"]) if pd.notna(last["rsi"]) else 50.0
-    rsi_vote = 1.0 if rsi >= 55 else (-1.0 if rsi <= 45 else 0.0)
-    rsi_lbl = "bullish" if rsi_vote > 0 else ("bearish" if rsi_vote < 0 else "neutral")
-    apply_feature("rsi_bias", rsi_vote, f"RSI {rsi_lbl} ({rsi:.1f})")
+    if rsi >= 55:
+        rsi_vote = 1.0
+        reasons.append(f"RSI bullish ({rsi:.1f}, w={w['rsi_bias']:.2f})")
+    elif rsi <= 45:
+        rsi_vote = -1.0
+        reasons.append(f"RSI bearish ({rsi:.1f}, w={w['rsi_bias']:.2f})")
+    else:
+        rsi_vote = 0.0
+        reasons.append(f"RSI neutral ({rsi:.1f})")
+    features["rsi_bias"] = rsi_vote
+    score += rsi_vote * w["rsi_bias"]
 
     macd_vote = 1.0 if last["macd"] > last["macd_signal"] else -1.0
-    apply_feature("macd_bias", macd_vote, f"MACD {'above' if macd_vote > 0 else 'below'} signal")
+    features["macd_bias"] = macd_vote
+    score += macd_vote * w["macd_bias"]
+    reasons.append(f"MACD {'above' if macd_vote > 0 else 'below'} signal (w={w['macd_bias']:.2f})")
 
     ret5 = float(last["return_5"]) if pd.notna(last["return_5"]) else 0.0
     ret15 = float(last["return_15"]) if pd.notna(last["return_15"]) else 0.0
     m5_vote = float(np.clip(ret5 * 0.6, -1.0, 1.0))
     m15_vote = float(np.clip(ret15 * 0.33, -1.0, 1.0))
-    apply_feature("mom_5m", m5_vote, f"5m momentum {ret5:+.3f}%")
-    apply_feature("mom_15m", m15_vote, f"15m momentum {ret15:+.3f}%")
+    features["mom_5m"] = m5_vote
+    features["mom_15m"] = m15_vote
+    score += m5_vote * w["mom_5m"]
+    score += m15_vote * w["mom_15m"]
+    reasons.append(f"5m mom {ret5:+.3f}% / 15m {ret15:+.3f}%")
 
     spread_pct = abs(cb_price - kr_price) / ((cb_price + kr_price) / 2) * 100
     ex_vote = 1.0 if (cb_price - kr_price) * ret5 >= 0 else -1.0
-    apply_feature("exchange_agreement", ex_vote, f"Exchange agreement (spread {spread_pct:.4f}%)")
+    features["exchange_agreement"] = ex_vote
+    score += ex_vote * w["exchange_agreement"]
+    reasons.append(f"Coinbase/Kraken spread {spread_pct:.4f}%")
 
     distance_pct = ((price - strike) / strike) * 100 if strike else 0.0
     dist_vote = float(np.clip(distance_pct * 1.05, -1.0, 1.0)) if strike else 0.0
-    apply_feature("strike_distance", dist_vote, f"Spot {distance_pct:+.3f}% vs strike")
+    features["strike_distance"] = dist_vote
+    score += dist_vote * w["strike_distance"]
+    if strike:
+        reasons.append(f"Spot is {distance_pct:+.3f}% vs strike (w={w['strike_distance']:.2f})")
 
-    # 2. External News, Macro Economy & Sentiment
-    if use_external:
-        apply_feature(
-            "news_sentiment",
-            float(news_ctx.get("score", 0.0)),
-            f"News sentiment: {news_ctx.get('label', 'Neutral')} ({news_ctx.get('score', 0.0):+.2f})"
-        )
-        apply_feature(
-            "macro_risk_on",
-            float(macro_ctx.get("score", 0.0)),
-            f"Macro economy (SPX/NDX/DXY/TNX): {macro_ctx.get('label', 'Neutral')} ({macro_ctx.get('score', 0.0):+.2f})"
-        )
-        apply_feature(
-            "fear_greed_bias",
-            float(fng_ctx.get("vote", 0.0)),
-            f"Fear & Greed: {fng_ctx.get('value', 50)}/100 ({fng_ctx.get('label', 'Neutral')})"
-        )
-
+    # Chart patterns
     patterns = detect_chart_patterns(df)
     reasons.append("Patterns: " + ", ".join(patterns))
 
     direction = "UP" if score >= 0 else "DOWN"
-    confidence = min(92.0, 50.0 + abs(score) * 7.5)
+    confidence = min(92.0, 50.0 + abs(score) * 8.0)
 
-    # Time-of-day UTC adjustment & auto-block
+    # Historical time-of-day (UTC hour) adjustment
     hour_key = now_utc.strftime("%H")
-    if hour_key in disabled_h:
-        confidence = max(45.0, confidence - 18.0)
-        reasons.append(f"🚫 Hour {hour_key}:00 UTC is AUTO-BLOCKED due to historically low win rate (-18.0 conf)")
-    else:
-        h_stat = state["hourly_stats"].get(hour_key)
-        if h_stat and (h_stat["wins"] + h_stat["losses"]) >= 3:
-            h_total = h_stat["wins"] + h_stat["losses"]
-            h_wr = h_stat["wins"] / h_total
-            adj = (h_wr - 0.5) * 18.0
-            confidence = float(np.clip(confidence + adj, 45.0, 95.0))
-            reasons.append(f"Time-of-day {hour_key}:00 UTC win rate {h_wr*100:.0f}% ({adj:+.1f} conf)")
+    h_stat = state["hourly_stats"].get(hour_key)
+    if h_stat and (h_stat["wins"] + h_stat["losses"]) >= 3:
+        h_total = h_stat["wins"] + h_stat["losses"]
+        h_wr = h_stat["wins"] / h_total
+        adj = (h_wr - 0.5) * 18.0  # -9 to +9 pts
+        confidence = float(np.clip(confidence + adj, 45.0, 95.0))
+        reasons.append(f"Time-of-day {hour_key}:00 UTC win rate {h_wr*100:.0f}% ({adj:+.1f} conf)")
 
-    # Pattern history adjustment & auto-penalty for pruned patterns
+    # Historical chart-pattern adjustment
     pat_adjs = []
-    pruned_pat_hits = [p for p in patterns if p in disabled_p]
-    if pruned_pat_hits:
-        confidence = max(45.0, confidence - 10.0)
-        reasons.append(f"🚫 Pruned losing pattern(s) detected: {', '.join(pruned_pat_hits)} (-10.0 conf)")
     for p in patterns:
-        if p in disabled_p:
-            continue
         p_stat = state["pattern_stats"].get(p)
         if p_stat and (p_stat["wins"] + p_stat["losses"]) >= 3:
             p_tot = p_stat["wins"] + p_stat["losses"]
@@ -726,16 +469,12 @@ def score_signal(
         confidence = float(np.clip(confidence + p_adj, 45.0, 95.0))
         reasons.append(f"Pattern history adjustment: {p_adj:+.1f} conf")
 
-    # Risk & whipsaw guards
     if spread_pct > 0.15:
         confidence = max(45.0, confidence - 12.0)
         reasons.append("Confidence reduced: exchange prices diverge")
     if abs(distance_pct) < 0.05 if strike else False:
         confidence = max(45.0, confidence - 8.0)
         reasons.append("Near-strike uncertainty")
-    if use_external and news_ctx.get("macro_shock"):
-        confidence = max(45.0, confidence - 7.0)
-        reasons.append("Confidence reduced: recent high-impact macro/economic headline detected")
 
     if confidence < 58:
         direction = "NO CLEAR EDGE"
@@ -744,12 +483,10 @@ def score_signal(
 
 
 # ---------------------------------------------------------------------------
-# Settlement, Online Learning & Auto-Pruning
+# Settlement & Online Learning Update
 # ---------------------------------------------------------------------------
-def resolve_pending_predictions(
-    state, current_blended_price: float, now_utc: datetime,
-    auto_prune: bool, min_samples_prune: int, prune_wr: float
-):
+def resolve_pending_predictions(state, current_blended_price: float, now_utc: datetime):
+    """Check any locked predictions whose 15m close time has passed and learn from results."""
     updated = False
     to_remove = []
 
@@ -762,23 +499,27 @@ def resolve_pending_predictions(
         except Exception:
             continue
 
+        # Wait at least 15 seconds after close before resolving
         if (now_utc - close_dt).total_seconds() < 15:
             continue
 
         direction = rec.get("direction")
         strike = rec.get("strike")
-        outcome = None
+        outcome = None  # "WIN" | "LOSS" | "PUSH" | "SKIP"
         settlement_source = "spot_estimate"
 
+        # Skip non-directional calls
         if direction not in ("UP", "DOWN"):
             outcome = "SKIP"
         else:
+            # 1) Try Kalshi official result
             m = fetch_kalshi_market_by_ticker(ticker)
             if m and m.get("result") in ("yes", "no"):
                 res = m["result"]
                 won = (direction == "UP" and res == "yes") or (direction == "DOWN" and res == "no")
                 outcome = "WIN" if won else "LOSS"
                 settlement_source = "kalshi_result"
+            # 2) Fallback: compare current spot against locked strike
             elif strike is not None and (now_utc - close_dt).total_seconds() >= 60:
                 if abs(current_blended_price - strike) < 1e-6:
                     outcome = "PUSH"
@@ -801,6 +542,7 @@ def resolve_pending_predictions(
             else:
                 state["losses"] += 1
 
+            # Update time-of-day stats
             hk = rec.get("hour_utc", now_utc.strftime("%H"))
             hs = state["hourly_stats"].setdefault(hk, {"wins": 0, "losses": 0})
             if outcome == "WIN":
@@ -808,6 +550,7 @@ def resolve_pending_predictions(
             else:
                 hs["losses"] += 1
 
+            # Update chart-pattern stats
             for pat in rec.get("patterns", []):
                 ps = state["pattern_stats"].setdefault(pat, {"wins": 0, "losses": 0})
                 if outcome == "WIN":
@@ -815,46 +558,29 @@ def resolve_pending_predictions(
                 else:
                     ps["losses"] += 1
 
-            # Update per-feature directional accuracy stats + online weights
+            # Online weight learning (gentle multiplicative / additive nudge)
             lr = 0.08
             sign_pred = 1.0 if direction == "UP" else -1.0
             actual_sign = sign_pred if outcome == "WIN" else -sign_pred
             feats = rec.get("features", {})
-            disabled_f = set(state.get("disabled_features", []))
-
             for k, v in feats.items():
                 if k not in state["weights"] or v == 0:
                     continue
-                agreed = (v * actual_sign) > 0
-                fstat = state["feature_stats"].setdefault(k, {"wins": 0, "losses": 0})
-                if agreed:
-                    fstat["wins"] += 1
-                else:
-                    fstat["losses"] += 1
-
-                # Keep pruned features at 0 weight unless manually restored
-                if k in disabled_f:
-                    state["weights"][k] = 0.0
-                    continue
-
-                agreement = 1.0 if agreed else -1.0
+                # Reward features that agreed with the actual outcome, nudge down those that disagreed
+                agreement = 1.0 if (v * actual_sign) > 0 else -1.0
                 new_w = state["weights"][k] + lr * agreement * abs(float(v))
                 state["weights"][k] = float(np.clip(new_w, 0.15, 2.50))
         elif outcome == "PUSH":
             state["pushes"] += 1
 
         state["resolved_history"].append(rec)
-        state["resolved_history"] = state["resolved_history"][-300:]
+        # Keep history bounded
+        state["resolved_history"] = state["resolved_history"][-200:]
         to_remove.append(ticker)
         updated = True
 
     for t in to_remove:
         state["locked_predictions"].pop(t, None)
-
-    if auto_prune:
-        pruned = run_strategy_pruning(state, min_samples_prune, prune_wr, now_utc)
-        if pruned:
-            updated = True
 
     if updated:
         save_state(state)
@@ -870,37 +596,31 @@ st.markdown(
     """
     <div style="text-align: left; margin-bottom: 0.25rem;">
         <div style="color: #FFD700; font-size: clamp(2rem, 6vw, 2.75rem); font-weight: 800; line-height: 1.1;">KrakenVader</div>
-        <div style="color: #cccccc; font-size: 1rem; margin-top: 0.15rem;">by - nate • v6 (Macro + News + Auto-Pruning Learner)</div>
+        <div style="color: #cccccc; font-size: 1rem; margin-top: 0.15rem;">by - nate</div>
     </div>
     """,
     unsafe_allow_html=True,
 )
 st.title("₿ BTC 15-Minute Kalshi Signal Bot")
-st.caption("Read-only • Learns from all data • Auto-removes failing strategies • News, Macro & Technicals")
+st.caption("Read-only • Locked predictions • Win/Loss tracker & adaptive learning • Split API feeds")
 
 refresh = st.sidebar.slider("Refresh interval (seconds)", 3, 30, 8)
 st.sidebar.markdown("---")
-use_external = st.sidebar.checkbox("Factor in News, Economy & Sentiment", value=True)
-
-st.sidebar.markdown("---")
-st.sidebar.subheader("Auto-Pruning (Eliminate Losers)")
-auto_prune = st.sidebar.checkbox(
-    "Auto-remove failing strategies",
-    value=True,
-    help="Automatically disables features, chart patterns, and UTC hours that consistently underperform."
-)
-min_samples_prune = st.sidebar.number_input("Min settled trades before pruning", 4, 50, DEFAULT_MIN_SAMPLES_PRUNE, 1)
-prune_wr_pct = st.sidebar.slider("Prune win-rate threshold (%)", 20, 48, int(DEFAULT_PRUNE_WIN_RATE * 100), 1)
-if st.sidebar.button("Restore All Pruned Strategies"):
-    state = restore_pruned_strategies(state)
-    st.sidebar.success("All pruned strategies restored.")
-
-st.sidebar.markdown("---")
 st.sidebar.subheader("Independent API Routing")
-pred_source = st.sidebar.selectbox("Prediction signal API", ["Coinbase (BTC-USD)", "Kraken (XBTUSD)"], index=0)
-flip_source = st.sidebar.selectbox("Flip / Reversal indicator API", ["Kraken (XBTUSD)", "Coinbase (BTC-USD)"], index=0)
-
+pred_source = st.sidebar.selectbox(
+    "Prediction signal API",
+    ["Coinbase (BTC-USD)", "Kraken (XBTUSD)"],
+    index=0,
+    help="Select the exchange API used exclusively for the UP/DOWN prediction score."
+)
+flip_source = st.sidebar.selectbox(
+    "Flip / Reversal indicator API",
+    ["Kraken (XBTUSD)", "Coinbase (BTC-USD)"],
+    index=0,
+    help="Select the exchange API used exclusively for reversal/flip detection."
+)
 st.sidebar.markdown("---")
+st.sidebar.caption("Predictions unlock when **≤ 12 minutes remain** and **LOCK** once the bot chooses **UP** or **DOWN** (skips locking on NO CLEAR EDGE).")
 if st.sidebar.button("Reset Win/Loss & Learning Data"):
     state = reset_state()
     st.sidebar.success("Learning history cleared.")
@@ -909,20 +629,32 @@ st.sidebar.info("Signals are heuristic, not guaranteed probabilities or financia
 st_autorefresh(interval=refresh * 1000, key="btc_refresh")
 
 try:
-    with st.spinner("Fetching exchanges, Kalshi market, news & macro economy..."):
+    with st.spinner("Fetching exchange candles and Kalshi market..."):
         cb_candles = get_coinbase_candles()
         kr_candles = get_kraken_candles()
         cb_price, kr_price = get_spot_prices()
         markets = get_kalshi_markets()
-        news_ctx = get_news_context()
-        macro_ctx = get_macro_context()
-        fng_ctx = get_fear_greed_index()
 
     cb_ind = add_indicators(cb_candles)
     kr_ind = add_indicators(kr_candles)
 
-    pred_df, pred_price, pred_label = (cb_ind, cb_price, "Coinbase API") if pred_source.startswith("Coinbase") else (kr_ind, kr_price, "Kraken API")
-    flip_df, flip_price, flip_label = (kr_ind, kr_price, "Kraken API") if flip_source.startswith("Kraken") else (cb_ind, cb_price, "Coinbase API")
+    if pred_source.startswith("Coinbase"):
+        pred_df = cb_ind
+        pred_price = cb_price
+        pred_label = "Coinbase API"
+    else:
+        pred_df = kr_ind
+        pred_price = kr_price
+        pred_label = "Kraken API"
+
+    if flip_source.startswith("Kraken"):
+        flip_df = kr_ind
+        flip_price = kr_price
+        flip_label = "Kraken API"
+    else:
+        flip_df = cb_ind
+        flip_price = cb_price
+        flip_label = "Coinbase API"
 
     market = choose_market(markets)
     ticker = market.get("ticker", "UNKNOWN") if market else None
@@ -931,13 +663,10 @@ try:
     blended_price = (cb_price + kr_price) / 2
     now_utc = datetime.now(timezone.utc)
 
-    state = resolve_pending_predictions(
-        state, blended_price, now_utc,
-        auto_prune=auto_prune,
-        min_samples_prune=int(min_samples_prune),
-        prune_wr=prune_wr_pct / 100.0,
-    )
+    # Settle any previously locked predictions whose windows have closed
+    state = resolve_pending_predictions(state, blended_price, now_utc)
 
+    # Calculate 15-minute window timing
     time_remaining_sec = None
     elapsed_sec = None
     prediction_unlocked = False
@@ -946,11 +675,18 @@ try:
         elapsed_sec = max(0.0, MARKET_DURATION_SEC - time_remaining_sec)
         prediction_unlocked = 0 < time_remaining_sec <= PREDICTION_LOCK_REMAINING_SEC
 
-    reference_strike = strike if strike is not None else blended_price
     if strike is None:
         st.warning("Kalshi returned open markets, but no strike was available yet. Using current spot as temporary reference.")
+        reference_strike = blended_price
+    else:
+        reference_strike = strike
 
-    reversal_state, reversal_strength, reversal_reasons = detect_reversal(flip_df, flip_price, strike)
+    # Always run live flip indicator on its independent API feed
+    reversal_state, reversal_strength, reversal_reasons = detect_reversal(
+        flip_df, flip_price, strike
+    )
+
+    # Check if this market already has a LOCKED prediction
     locked_rec = state["locked_predictions"].get(ticker) if ticker else None
 
     if locked_rec:
@@ -964,11 +700,12 @@ try:
         is_locked_now = True
     else:
         direction, confidence, score, reasons, rsi, ret5, ret15, dist, spread, features, patterns = score_signal(
-            pred_df, pred_price, reference_strike, cb_price, kr_price, state, now_utc,
-            news_ctx, macro_ctx, fng_ctx, use_external=use_external
+            pred_df, pred_price, reference_strike, cb_price, kr_price, state, now_utc
         )
         is_locked_now = False
 
+        # Once unlocked (<= 12m remaining), we have a real ticker, and the bot chooses UP or DOWN, LOCK the prediction!
+        # Do NOT lock when it says "NO CLEAR EDGE" — keep evaluating until it picks UP or DOWN.
         if prediction_unlocked and ticker and ticker != "UNKNOWN" and direction in ("UP", "DOWN"):
             locked_rec = {
                 "ticker": ticker,
@@ -990,34 +727,41 @@ try:
             save_state(state)
             is_locked_now = True
 
+    # Top metrics row
     c1, c2, c3, c4 = st.columns(4)
     c1.metric("BTC blended spot", f"${blended_price:,.2f}")
     c2.metric("Coinbase BTC-USD", f"${cb_price:,.2f}")
     c3.metric("Kraken BTC/USD", f"${kr_price:,.2f}")
     c4.metric("Exchange spread", f"{spread:.4f}%")
 
-    if news_ctx.get("macro_shock"):
-        st.warning(f"⚠️ **High-Impact Macro/News Alert:** *{news_ctx['shock_hits'][0]}*")
-
+    # Timing bar
     if close_dt is not None:
         wait_remaining = max(0.0, time_remaining_sec - PREDICTION_LOCK_REMAINING_SEC)
-        st.progress(float(np.clip(elapsed_sec / MARKET_DURATION_SEC, 0.0, 1.0)))
+        progress = float(np.clip(elapsed_sec / MARKET_DURATION_SEC, 0.0, 1.0))
+        st.progress(progress)
         if is_locked_now:
             st.caption(f"🔒 Elapsed: **{format_duration(elapsed_sec)}** / 15m 00s • Remaining: **{format_duration(time_remaining_sec)}** • **Prediction LOCKED for `{ticker}`**")
         elif prediction_unlocked:
             st.caption(f"⏱️ Elapsed: **{format_duration(elapsed_sec)}** / 15m 00s • Remaining: **{format_duration(time_remaining_sec)}** • **Prediction UNLOCKED**")
         elif time_remaining_sec > PREDICTION_LOCK_REMAINING_SEC:
-            st.caption(f"⏳ Elapsed: **{format_duration(elapsed_sec)}** / 15m 00s • Remaining: **{format_duration(time_remaining_sec)}** • Unlocks in **{format_duration(wait_remaining)}**")
+            st.caption(f"⏳ Elapsed: **{format_duration(elapsed_sec)}** / 15m 00s • Remaining: **{format_duration(time_remaining_sec)}** • Prediction unlocks in **{format_duration(wait_remaining)}** (at 12m left / 3m in)")
         else:
             st.caption("⌛ Market window has closed. Waiting for the next open KXBTC15M market...")
+    else:
+        st.warning("No market close time returned by Kalshi. Prediction remains locked until a valid close time is available.")
 
     st.divider()
     left, right = st.columns([1.2, 1])
     with left:
         st.subheader(f"15-minute direction signal ({pred_label})")
+
         if not prediction_unlocked and not is_locked_now:
-            wait_msg = f" ({format_duration(time_remaining_sec - PREDICTION_LOCK_REMAINING_SEC)} until unlock)" if (close_dt is not None and time_remaining_sec > PREDICTION_LOCK_REMAINING_SEC) else ""
-            st.info(f"⏳ WAITING — No prediction until 12 minutes left{wait_msg}")
+            if close_dt is not None and time_remaining_sec > PREDICTION_LOCK_REMAINING_SEC:
+                wait_remaining = time_remaining_sec - PREDICTION_LOCK_REMAINING_SEC
+                st.info(f"⏳ WAITING — No prediction until 12 minutes left ({format_duration(wait_remaining)} until unlock)")
+            else:
+                st.info("⏳ WAITING — No active prediction window right now")
+            st.caption("Observation mode: live prices, charts, and flip indicator remain active. Once the prediction is made at ≤ 12m left, it stays locked until settlement.")
         else:
             lock_badge = " 🔒 LOCKED" if is_locked_now else ""
             if direction == "UP":
@@ -1026,6 +770,10 @@ try:
                 st.error(f"DOWN ↓{lock_badge}  |  Heuristic confidence: {confidence:.0f}/100")
             else:
                 st.warning(f"NO CLEAR EDGE{lock_badge}  |  Heuristic confidence: {confidence:.0f}/100")
+            if locked_rec:
+                st.caption(f"Locked at `{locked_rec.get('locked_at', '')[:19].replace('T', ' ')} UTC` at ${locked_rec.get('entry_price', pred_price):,.2f} — will auto-grade after close.")
+            elif direction == "NO CLEAR EDGE":
+                st.caption("Still watching — prediction will **not** lock until it chooses **UP** or **DOWN**.")
 
         m1, m2 = st.columns(2)
         m1.metric("Prediction score", f"{score:+.2f}" if (prediction_unlocked or is_locked_now) else "Locked (12m left)")
@@ -1046,61 +794,35 @@ try:
             st.write(f"**Ticker:** `{market.get('ticker', 'N/A')}`")
             st.write(f"**Title:** {market.get('title') or market.get('subtitle') or 'Title not supplied'}")
             st.write(f"**Strike / floor:** {f'${strike:,.2f}' if strike else 'Not posted'}")
-            st.write(f"**Close:** {market.get('close_time') or market.get('expiration_time') or 'Not supplied'}")
+            close_raw = market.get("close_time") or market.get("expiration_time") or "Not supplied"
+            st.write(f"**Close:** {close_raw}")
             st.write(f"**Status:** {market.get('status', 'unknown')}")
+            yes_bid = market.get("yes_bid_dollars", market.get("yes_bid"))
+            yes_ask = market.get("yes_ask_dollars", market.get("yes_ask"))
+            if yes_bid is not None: st.write(f"**YES bid:** {yes_bid}")
+            if yes_ask is not None: st.write(f"**YES ask:** {yes_ask}")
         else:
-            st.warning("No open KXBTC15M market was returned.")
+            st.warning("No open KXBTC15M market was returned. Check the series availability on Kalshi.")
 
+    # Win / Loss & Adaptive Learning Dashboard
     st.divider()
-    st.subheader("Global Economy, News & Sentiment Context")
-    mkts = macro_ctx.get("markets", {})
-    e1, e2, e3, e4, e5 = st.columns(5)
-    e1.metric("S&P 500", f"{mkts['sp500']['day_pct']:+.2f}%" if mkts.get("sp500") else "—", f"15m: {mkts['sp500']['pct_15m']:+.2f}%" if mkts.get("sp500") else None)
-    e2.metric("Nasdaq", f"{mkts['nasdaq']['day_pct']:+.2f}%" if mkts.get("nasdaq") else "—", f"15m: {mkts['nasdaq']['pct_15m']:+.2f}%" if mkts.get("nasdaq") else None)
-    e3.metric("US Dollar (DXY)", f"{mkts['dxy']['day_pct']:+.2f}%" if mkts.get("dxy") else "—", "Inverse to BTC", delta_color="inverse")
-    e4.metric("10Y Yield", f"{mkts['tnx']['day_pct']:+.2f}%" if mkts.get("tnx") else "—", f"{mkts['tnx']['price']:.2f}%" if mkts.get("tnx") else None, delta_color="inverse")
-    e5.metric("Fear & Greed", f"{fng_ctx['value']}/100", fng_ctx["label"])
-
-    n_col1, n_col2 = st.columns([1, 2])
-    with n_col1:
-        st.write(f"**Macro Regime:** {macro_ctx['label']} (`{macro_ctx['score']:+.2f}`)")
-        st.write(f"**News Sentiment:** {news_ctx['label']} (`{news_ctx['score']:+.2f}`)")
-    with n_col2:
-        if news_ctx["headlines"]:
-            for h in news_ctx["headlines"][:5]:
-                tag = "🟢" if h["sentiment"] > 0 else ("🔴" if h["sentiment"] < 0 else "⚪")
-                shock = " ⚠️ MACRO" if h["macro_flag"] else ""
-                st.write(f"{tag} [{h['title']}]({h['url']}) — *{h['source']} ({h['age_min']}m ago)*{shock}")
-
-    # Performance, Auto-Pruning & Adaptive Learning Dashboard
-    st.divider()
-    st.subheader("Performance, Adaptive Learning & Auto-Pruning")
+    st.subheader("Performance & Adaptive Learning")
     total_wl = state["wins"] + state["losses"]
     win_rate = (state["wins"] / total_wl * 100) if total_wl > 0 else 0.0
     p1, p2, p3, p4 = st.columns(4)
     p1.metric("Wins", state["wins"])
     p2.metric("Losses", state["losses"])
     p3.metric("Win Rate", f"{win_rate:.1f}%" if total_wl > 0 else "—")
-    p4.metric("Pruned Strategies", len(state["disabled_features"]) + len(state["disabled_patterns"]) + len(state["disabled_hours"]))
+    p4.metric("Pending Locked", len(state["locked_predictions"]))
 
     l1, l2 = st.columns(2)
     with l1:
-        st.write("**Feature Accuracy & Weights**")
-        f_rows = []
-        for k, v in state["weights"].items():
-            fs = state["feature_stats"].get(k, {"wins": 0, "losses": 0})
-            tot = fs["wins"] + fs["losses"]
-            wr = (fs["wins"] / tot * 100) if tot else None
-            status = "PRUNED" if k in state["disabled_features"] else "ACTIVE"
-            f_rows.append({
-                "feature": k,
-                "status": status,
-                "weight": round(v, 3),
-                "W/L": f"{fs['wins']}/{fs['losses']}",
-                "win_%": round(wr, 1) if wr is not None else "—",
-            })
-        st.dataframe(pd.DataFrame(f_rows), use_container_width=True, hide_index=True)
-
+        st.write("**Learned Feature Weights**")
+        w_df = pd.DataFrame([
+            {"feature": k, "weight": round(v, 3)}
+            for k, v in state["weights"].items()
+        ]).sort_values("weight", ascending=False)
+        st.dataframe(w_df, use_container_width=True, hide_index=True)
     with l2:
         st.write("**Chart Pattern Win Rates**")
         if state["pattern_stats"]:
@@ -1108,19 +830,30 @@ try:
             for pat, s in state["pattern_stats"].items():
                 tot = s["wins"] + s["losses"]
                 wr = (s["wins"] / tot * 100) if tot else 0
-                status = "PRUNED" if pat in state["disabled_patterns"] else "ACTIVE"
-                p_rows.append({"pattern": pat, "status": status, "W": s["wins"], "L": s["losses"], "win_%": round(wr, 1)})
+                p_rows.append({"pattern": pat, "W": s["wins"], "L": s["losses"], "win_%": round(wr, 1)})
             st.dataframe(pd.DataFrame(p_rows).sort_values("win_%", ascending=False), use_container_width=True, hide_index=True)
         else:
-            st.caption("No settled pattern stats yet.")
+            st.caption("No settled pattern stats yet. Stats populate automatically as markets close.")
 
-    if state["pruning_log"]:
-        st.write("**Recent Auto-Pruning Log**")
-        st.dataframe(pd.DataFrame(state["pruning_log"][-8:][::-1]), use_container_width=True, hide_index=True)
+    if state["hourly_stats"]:
+        st.write("**Time-of-Day Win Rates (UTC Hour)**")
+        h_rows = []
+        for hk, s in sorted(state["hourly_stats"].items()):
+            tot = s["wins"] + s["losses"]
+            wr = (s["wins"] / tot * 100) if tot else 0
+            h_rows.append({"hour_utc": f"{hk}:00", "W": s["wins"], "L": s["losses"], "win_%": round(wr, 1)})
+        st.dataframe(pd.DataFrame(h_rows), use_container_width=True, hide_index=True)
+
+    if state["resolved_history"]:
+        st.write("**Recent Settled Predictions**")
+        hist_df = pd.DataFrame(state["resolved_history"][-10:][::-1])
+        cols = [c for c in ["ticker", "direction", "confidence", "outcome", "strike", "resolved_price", "settlement_source", "hour_utc"] if c in hist_df.columns]
+        st.dataframe(hist_df[cols], use_container_width=True, hide_index=True)
 
     st.divider()
-    st.subheader(f"Trend chart — {pred_label}")
-    st.line_chart(pred_df.tail(90).set_index("time")[["close", "ema9", "ema21"]], height=280)
+    st.subheader(f"Trend chart — {pred_label} (Prediction feed)")
+    chart_df = pred_df.tail(90).set_index("time")[["close", "ema9", "ema21"]]
+    st.line_chart(chart_df, height=300)
 
     if reversal_reasons:
         st.subheader(f"Flip / Reversal indicators ({flip_label})")
@@ -1131,6 +864,23 @@ try:
     for item in reasons:
         st.write("• " + item)
 
+    st.subheader("Exchange candle snapshots")
+    a, b = st.columns(2)
+    with a:
+        st.write("**Coinbase — latest 1-minute candles**")
+        st.dataframe(cb_ind.tail(8)[["time", "open", "high", "low", "close", "volume", "rsi"]], use_container_width=True, hide_index=True)
+    with b:
+        st.write("**Kraken — latest 1-minute candles**")
+        st.dataframe(kr_ind.tail(8)[["time", "open", "high", "low", "close", "volume", "rsi"]], use_container_width=True, hide_index=True)
+
+    st.subheader(f"5-minute trend confirmation ({pred_label})")
+    five = resample_5m(pred_df[["time", "open", "high", "low", "close", "volume"]])
+    if len(five):
+        f = five.iloc[-1]
+        trend5 = "Bullish" if f["ema9"] > f["ema21"] else "Bearish"
+        st.write(f"**5m trend:** {trend5}  •  **RSI:** {f['rsi']:.1f}  •  **MACD:** {f['macd']:.2f}")
+        st.line_chart(five.tail(48).set_index("time")[["close", "ema9", "ema21"]], height=240)
+
     st.caption(f"Last successful refresh: {datetime.now(timezone.utc).strftime('%Y-%m-%d %H:%M:%S UTC')}")
 except requests.HTTPError as e:
     st.error(f"An exchange/API request failed: {e}. The app will retry on the next refresh.")
@@ -1138,3 +888,4 @@ except requests.RequestException as e:
     st.error(f"Network error: {e}. Check your internet connection.")
 except Exception as e:
     st.error(f"Data or parsing error: {e}")
+    st.caption("The dashboard will retry automatically. If this persists, check the README troubleshooting section.")

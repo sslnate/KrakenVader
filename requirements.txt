@@ -3,3 +3,4 @@ streamlit-autorefresh>=1.0.1
 requests>=2.31
 pandas>=2.1
 numpy>=1.26
+cryptography>=42.0

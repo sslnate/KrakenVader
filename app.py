@@ -9,6 +9,8 @@ import pandas as pd
 import requests
 import streamlit as st
 from streamlit_autorefresh import st_autorefresh
+from kalshi_trader import KalshiClient, execute_entry, manage_stop_loss
+from exit_advisor import advise_exit
 
 st.set_page_config(page_title="KrakenVader — BTC 15m Kalshi Signal Bot", page_icon="₿", layout="wide")
 
@@ -46,8 +48,10 @@ st.markdown("""
 .block-container {max-width: 1100px; padding: 1rem 1rem 2rem 1rem;}
 [data-testid="stMetric"] {background: rgba(128,128,128,.09); padding: 12px; border-radius: 12px;}
 [data-testid="stMetricValue"] {font-size: clamp(1.15rem, 5vw, 2rem);}
-h1 {font-size: clamp(1.45rem, 6vw, 2.15rem) !important;}
-h2 {font-size: clamp(1.15rem, 4.5vw, 1.55rem) !important;}
+h1 {font-size: clamp(1.45rem, 6vw, 2.15rem) !important; color: #F6C945 !important;}
+h2 {font-size: clamp(1.15rem, 4.5vw, 1.55rem) !important; color: #62D9F5 !important;}
+[data-testid="stMetric"] {border: 1px solid rgba(98,217,245,.28); box-shadow: 0 3px 16px rgba(0,0,0,.12);}
+.stButton button {border-radius: 10px; font-weight: 700;}
 div[data-testid="stDataFrame"] {font-size: .82rem;}
 @media (max-width: 700px) {
   .block-container {padding-left: .65rem; padding-right: .65rem;}
@@ -171,6 +175,46 @@ def fetch_kalshi_market_by_ticker(ticker: str):
         return payload.get("market", payload)
     except Exception:
         return None
+
+
+@st.cache_data(ttl=4, show_spinner=False)
+def get_kalshi_orderbook(ticker: str):
+    """Fetch public YES/NO bid ladders; asks are implied by the opposite bid."""
+    if not ticker:
+        return None
+    try:
+        payload = get_json(f"{KALSHI}/markets/{ticker}/orderbook")
+        return payload.get("orderbook_fp", payload.get("orderbook", {}))
+    except Exception:
+        return None
+
+
+def enrich_market_with_orderbook(market):
+    """Attach best executable quotes and top-level depth where available."""
+    if not market:
+        return market
+    book = get_kalshi_orderbook(market.get("ticker"))
+    if not book:
+        return market
+    yes_levels = book.get("yes_dollars", []) or []
+    no_levels = book.get("no_dollars", []) or []
+    try:
+        if yes_levels:
+            best_yes = max(yes_levels, key=lambda x: float(x[0]))
+            market["yes_bid_dollars"] = float(best_yes[0])
+            market["yes_bid_size"] = float(best_yes[1])
+        if no_levels:
+            best_no = max(no_levels, key=lambda x: float(x[0]))
+            market["yes_ask_dollars"] = 1.0 - float(best_no[0])
+            market["yes_ask_size"] = float(best_no[1])
+        market["orderbook_depth"] = {
+            "yes_bid_levels": len(yes_levels), "no_bid_levels": len(no_levels),
+            "yes_bid_top_size": market.get("yes_bid_size"),
+            "yes_ask_top_size": market.get("yes_ask_size"),
+        }
+    except (TypeError, ValueError, IndexError):
+        market["orderbook_depth"] = None
+    return market
 
 
 # ---------------------------------------------------------------------------
@@ -602,7 +646,32 @@ st.markdown(
     unsafe_allow_html=True,
 )
 st.title("₿ BTC 15-Minute Kalshi Signal Bot")
-st.caption("Read-only • Locked predictions • Win/Loss tracker & adaptive learning • Split API feeds")
+st.caption("BTC 15-minute predictions • Kalshi execution is opt-in • Split Coinbase/Kraken feeds")
+
+def get_secret(name, default=""):
+    try:
+        return st.secrets.get(name, default)
+    except Exception:
+        return os.getenv(name, default)
+
+kalshi_key_id = get_secret("KALSHI_API_KEY_ID")
+kalshi_private_key = get_secret("KALSHI_PRIVATE_KEY")
+kalshi_base_url = get_secret("KALSHI_BASE_URL", "https://external-api.kalshi.com/trade-api/v2")
+st.sidebar.markdown("---")
+st.sidebar.subheader("Kalshi Auto-Trading")
+live_trading = st.sidebar.checkbox("ENABLE LIVE TRADING", value=False,
+    help="When enabled, each newly locked UP/DOWN prediction submits an immediate-or-cancel order.")
+contracts_per_signal = st.sidebar.number_input("Contracts per signal", min_value=1, max_value=100, value=10, step=1)
+stop_loss_cents = st.sidebar.number_input("Hard stop loss (¢)", min_value=1, max_value=99, value=15, step=1)
+first_target_cents = st.sidebar.number_input("First profit target (¢)", min_value=1, max_value=98, value=15, step=1)
+final_target_cents = st.sidebar.number_input("Final profit target (¢)", min_value=2, max_value=99, value=25, step=1)
+time_exit_seconds = st.sidebar.number_input("Close before expiry (seconds)", min_value=30, max_value=600, value=120, step=30)
+if live_trading and (not kalshi_key_id or not kalshi_private_key):
+    st.sidebar.error("Add KALSHI_API_KEY_ID and KALSHI_PRIVATE_KEY in Streamlit Secrets.")
+if live_trading and kalshi_key_id and kalshi_private_key:
+    st.sidebar.warning("LIVE ORDERS ENABLED — real money at risk.")
+else:
+    st.sidebar.info("Trading disabled. Signals and dashboard remain active.")
 
 refresh = st.sidebar.slider("Refresh interval (seconds)", 3, 30, 8)
 st.sidebar.markdown("---")
@@ -657,11 +726,34 @@ try:
         flip_label = "Coinbase API"
 
     market = choose_market(markets)
+    market = enrich_market_with_orderbook(market)
     ticker = market.get("ticker", "UNKNOWN") if market else None
     strike = market_strike(market)
     close_dt = get_market_close_dt(market)
     blended_price = (cb_price + kr_price) / 2
     now_utc = datetime.now(timezone.utc)
+    kalshi_client = None
+    if kalshi_key_id and kalshi_private_key:
+        try:
+            kalshi_client = KalshiClient(kalshi_key_id, kalshi_private_key, kalshi_base_url)
+        except Exception as auth_setup_error:
+            st.sidebar.error(f"Kalshi key configuration error: {auth_setup_error}")
+
+    # Monitor existing live positions on every dashboard refresh, even if entry toggle is off.
+    active_trade_ticker = next((t for t, r in state["locked_predictions"].items()
+                                if r.get("trade", {}).get("status") == "OPEN"), None)
+    if active_trade_ticker and kalshi_client:
+        try:
+            fresh_market = fetch_kalshi_market_by_ticker(active_trade_ticker)
+            trade = state["locked_predictions"][active_trade_ticker]["trade"]
+            if fresh_market:
+                updated_trade = manage_stop_loss(kalshi_client, trade, fresh_market, stop_loss_cents)
+                state["locked_predictions"][active_trade_ticker]["trade"] = updated_trade
+                save_state(state)
+                if updated_trade.get("status", "").startswith("STOP"):
+                    st.warning(f"Stop-loss activated for {active_trade_ticker}: {updated_trade['status']}")
+        except Exception as stop_error:
+            st.error(f"Stop-loss monitor error for {active_trade_ticker}: {stop_error}")
 
     # Settle any previously locked predictions whose windows have closed
     state = resolve_pending_predictions(state, blended_price, now_utc)
@@ -727,6 +819,31 @@ try:
             save_state(state)
             is_locked_now = True
 
+            # One entry attempt per market lock. Persist the attempt before sending to prevent
+            # duplicate orders if Streamlit reruns while the network request is in flight.
+            locked_rec["trade"] = {"status": "ENTRY_PENDING", "contracts_requested": int(contracts_per_signal)}
+            state["locked_predictions"][ticker] = locked_rec
+            save_state(state)
+            if live_trading and kalshi_client:
+                try:
+                    trade_result = execute_entry(kalshi_client, market, direction, int(contracts_per_signal))
+                    locked_rec["trade"] = trade_result
+                    state["locked_predictions"][ticker] = locked_rec
+                    save_state(state)
+                    if trade_result["contracts_filled"] > 0:
+                        st.success(f"Kalshi entry filled: {trade_result['contracts_filled']:.2f} contracts at ${trade_result['entry_price']:.2f} per contract.")
+                    else:
+                        st.warning("Kalshi IOC entry received no fill; no position opened.")
+                except Exception as trade_error:
+                    locked_rec["trade"] = {"status": "ENTRY_ERROR", "error": str(trade_error)}
+                    state["locked_predictions"][ticker] = locked_rec
+                    save_state(state)
+                    st.error(f"Kalshi entry failed: {trade_error}")
+            elif not live_trading:
+                locked_rec["trade"] = {"status": "SIGNAL_ONLY"}
+                state["locked_predictions"][ticker] = locked_rec
+                save_state(state)
+
     # Top metrics row
     c1, c2, c3, c4 = st.columns(4)
     c1.metric("BTC blended spot", f"${blended_price:,.2f}")
@@ -754,6 +871,7 @@ try:
     left, right = st.columns([1.2, 1])
     with left:
         st.subheader(f"15-minute direction signal ({pred_label})")
+        st.caption("Confidence is a heuristic strength score from indicators and local history; it is not a calibrated win probability or an expected-value estimate.")
 
         if not prediction_unlocked and not is_locked_now:
             if close_dt is not None and time_remaining_sec > PREDICTION_LOCK_REMAINING_SEC:
@@ -801,8 +919,69 @@ try:
             yes_ask = market.get("yes_ask_dollars", market.get("yes_ask"))
             if yes_bid is not None: st.write(f"**YES bid:** {yes_bid}")
             if yes_ask is not None: st.write(f"**YES ask:** {yes_ask}")
+            depth = market.get("orderbook_depth") or {}
+            if depth:
+                st.write(f"**Top YES bid depth:** {depth.get('yes_bid_top_size', '—')} contracts")
+                st.write(f"**Top YES ask depth:** {depth.get('yes_ask_top_size', '—')} contracts")
+                st.caption("Depth is top-of-book size from the public order book, not total market liquidity or open interest.")
+            for label, key in (("Open interest", "open_interest"), ("Volume", "volume"), ("YES bid size", "yes_bid_size"), ("YES ask size", "yes_ask_size")):
+                if market.get(key) is not None:
+                    st.write(f"**{label}:** {market.get(key)}")
+            if yes_bid is not None and yes_ask is not None:
+                try:
+                    bid_d = float(yes_bid) / 100 if float(yes_bid) > 1 else float(yes_bid)
+                    ask_d = float(yes_ask) / 100 if float(yes_ask) > 1 else float(yes_ask)
+                    st.write(f"**YES spread:** {(ask_d-bid_d)*100:.1f}¢")
+                    if ask_d - bid_d > 0.08:
+                        st.warning("Wide Kalshi spread (>8¢): execution costs may erase the apparent edge.")
+                except (TypeError, ValueError):
+                    pass
         else:
             st.warning("No open KXBTC15M market was returned. Check the series availability on Kalshi.")
+
+    # Execution status
+    st.divider()
+    st.subheader("Kalshi execution status")
+    if locked_rec and locked_rec.get("trade"):
+        st.json(locked_rec["trade"])
+        if locked_rec["trade"].get("status") == "OPEN":
+            st.caption(f"Position is monitored for a {int(stop_loss_cents)}¢ adverse move on each refresh.")
+    else:
+        st.caption("No trade has been attempted for the current market lock.")
+
+    # Position management: advisory profit-taking and hold/exit guidance
+    st.divider()
+    st.subheader("Position manager — hold, trim, or sell")
+    active_record = state["locked_predictions"].get(ticker) if ticker else None
+    active_trade = active_record.get("trade", {}) if active_record else {}
+    if active_trade.get("status") == "OPEN" and market:
+        plan = advise_exit(
+            active_trade, market, time_remaining_sec, reversal_state,
+            stop_cents=int(stop_loss_cents),
+            first_target_cents=int(first_target_cents),
+            final_target_cents=int(final_target_cents),
+            time_exit_seconds=int(time_exit_seconds),
+        )
+        if plan:
+            if plan.action in ("EXIT NOW", "CLOSE BEFORE EXPIRY"):
+                st.error(f"{plan.action}: {plan.reason}")
+            elif plan.action in ("TAKE PROFIT", "TAKE PROFIT / EXIT"):
+                st.success(f"{plan.action}: {plan.reason}")
+            elif plan.action == "TRIM / TRAIL":
+                st.warning(f"{plan.action}: {plan.reason}")
+            else:
+                st.info(f"{plan.action}: {plan.reason}")
+            e1, e2, e3, e4 = st.columns(4)
+            e1.metric("Executable exit mark", f"${plan.mark:.2f}")
+            e2.metric("Open P/L per contract", f"${plan.pnl_per_contract:+.2f}")
+            e3.metric("Stop level", f"${plan.stop:.2f}")
+            e4.metric("Final target", f"${plan.final_target:.2f}")
+            st.caption(f"First target ${plan.first_target:.2f} • Return on entry cost {plan.pnl_pct_on_cost:+.1f}% • Position {active_trade.get('direction')} • {int(active_trade.get('contracts_filled', 0))} contracts")
+            st.warning("Exit guidance is advisory. The existing hard-stop routine may submit an IOC exit; profit targets and time exits are not automatically sold. Confirm the live order book before manually closing.")
+        else:
+            st.warning("Cannot calculate a reliable exit mark: Kalshi bid/ask or entry price is missing. Do not infer a mark from last trade.")
+    else:
+        st.caption("No filled open position in the current market. The exit advisor activates after an entry fill.")
 
     # Win / Loss & Adaptive Learning Dashboard
     st.divider()

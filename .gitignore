@@ -1,0 +1,5 @@
+__pycache__/
+*.py[cod]
+.streamlit/secrets.toml
+bot_learning_history.json
+.env

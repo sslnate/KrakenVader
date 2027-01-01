@@ -1,17 +1,53 @@
-# BTC 15-Minute Kalshi Signal Bot (v4)
+# KrakenVader — BTC 15-Minute Kalshi Signal Bot
 
-A read-only Streamlit dashboard that polls public market-data endpoints, locks predictions once made, tracks wins/losses over time, and adapts its weights using statistics, time-of-day performance, and chart patterns.
+## What's upgraded
+- Coinbase and Kraken 1-minute candles, spot prices, technical indicators and exchange divergence.
+- Kalshi KXBTC15M market selection with public order-book top-of-book quotes and depth when available.
+- Signal lock, settlement tracking, historical win/loss display and adaptive feature weights.
+- New position manager: executable mark, P/L per contract, hard stop, first profit target, final target, opposing-reversal warning, and close-before-expiry rule.
+- Bright, responsive Streamlit dashboard suitable for desktop and mobile browsers.
 
-## What's New in v4
+## Important limitations
+- Signal confidence is a heuristic indicator-strength score, NOT a calibrated probability of winning.
+- Public order-book top-level size is not open interest and is not full-market liquidity. The app displays open interest/volume only if those fields are returned by the market endpoint.
+- The profit-taking advisor is advisory only. It does not automatically sell at profit targets or the time exit. The existing hard-stop routine may submit an IOC exit while the dashboard is running.
+- A dashboard refresh loop is not a guaranteed stop. Network outages, stale quotes, partial fills, API errors, or thin liquidity can delay/prevent an exit.
+- The existing live-entry / stop execution code is retained from the supplied project, but must be tested in Kalshi demo before any real-money use. Keep live trading OFF until the complete order lifecycle, fill accounting, and exits have been independently verified.
+- This bot does not promise maximum earnings. Fast BTC markets can gap through stops and lose the full amount at risk.
 
-- **Prediction Lock:** Once a market reaches **≤ 12 minutes remaining** and the bot issues a prediction, that call is **locked** to the market ticker and saved to `bot_learning_history.json`. It will not flip-flop during the rest of the 15-minute window.
-- **Win / Loss Tracker:** Automatically checks settled markets after close (first trying Kalshi's official `result` field, then falling back to spot vs. locked strike) and updates total **Wins**, **Losses**, and **Win Rate**.
-- **Adaptive Learning:** Over time, the bot updates:
-  - **Feature weights** (`ema_trend`, `rsi_bias`, `macd_bias`, `mom_5m`, `mom_15m`, `exchange_agreement`, `strike_distance`) via online updates after every win/loss.
-  - **Time-of-day stats** (UTC hour win rates) that gently adjust confidence once an hour has ≥ 3 settled trades.
-  - **Chart pattern stats** (hammer, shooting star, bullish/bearish engulfing, range breakout/breakdown, staircase trends, volume surges) that adjust confidence once a pattern has ≥ 3 settled trades.
-- **Independent API Routing:** Prediction (default: Coinbase) and Flip/Reversal Indicator (default: Kraken) remain on separate API feeds.
+## GitHub / Streamlit Cloud deployment
+1. Upload the files in this folder to the root of your GitHub repository.
+2. In Streamlit Community Cloud, deploy the repository with `app.py` as the main file.
+3. Leave ENABLE LIVE TRADING unchecked. Confirm the dashboard updates and the Kalshi market/order book appears.
+4. For authenticated trading tests, use Kalshi demo credentials and the demo API base URL first.
+5. Only add production credentials after demo testing and only if you understand the risk.
 
-## Important note on cloud hosting
+## Local run
+```bash
+pip install -r requirements.txt
+streamlit run app.py
+```
 
-On ephemeral containers (like free Streamlit Cloud restarts), `bot_learning_history.json` resets when the container restarts. For permanent history, run locally or mount a persistent volume.
+## Secrets
+Add credentials through Streamlit Cloud -> App -> Settings -> Secrets. Do not put secrets in GitHub.
+
+```toml
+KALSHI_API_KEY_ID = "YOUR_NEW_KEY_ID"
+KALSHI_PRIVATE_KEY = """-----BEGIN PRIVATE KEY-----
+YOUR_NEW_PRIVATE_KEY
+-----END PRIVATE KEY-----"""
+KALSHI_BASE_URL = "https://external-api.demo.kalshi.co/trade-api/v2"
+```
+
+For production, set KALSHI_BASE_URL to the production API only after demo verification. `.streamlit/secrets.toml` is ignored by Git.
+
+## Exit-plan defaults
+- Hard stop: 15¢ adverse move per contract.
+- First target: +15¢; consider trimming and protecting the remainder.
+- Final target: +25¢; consider closing the remainder.
+- Time exit: close/reevaluate with 2 minutes remaining.
+
+These are configurable starting rules, not optimized or guaranteed levels. Fees, spread, fill prices and market liquidity change realized P/L.
+
+## Security
+A Kalshi private key was previously pasted into a chat. Revoke that key in Kalshi, create a replacement, and never commit it to GitHub or include it in source files. Use Streamlit Secrets instead.

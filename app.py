@@ -9,13 +9,12 @@ import pandas as pd
 import requests
 import streamlit as st
 from streamlit_autorefresh import st_autorefresh
-from kalshi_trader import (KalshiClient, TradingStore, start_entry, submit_prepared_entry, manage_trade, realized_loss_today)
 
 st.set_page_config(page_title="KrakenVader — BTC 15m Kalshi Signal Bot", page_icon="₿", layout="wide")
 
 COINBASE = "https://api.exchange.coinbase.com"
 KRAKEN = "https://api.kraken.com/0/public"
-KALSHI = "https://external-api-read.kalshi.com/trade-api/v2"
+KALSHI = "https://external-api.kalshi.com/trade-api/v2"
 TIMEOUT = 8
 MARKET_DURATION_SEC = 15 * 60            # 15-minute Kalshi window
 PREDICTION_LOCK_REMAINING_SEC = 12 * 60  # Unlock when <= 12 minutes remain (3 minutes elapsed)
@@ -382,6 +381,80 @@ def detect_reversal(df, price: float, strike: Optional[float]):
     return "NONE", max(bull_score, bear_score), reasons
 
 
+
+def advanced_market_assessment(df, market, remaining_sec, reversal_state, reversal_strength):
+    """Read-only crowd/price-action assessment. Candle volume is only a whale proxy."""
+    last = df.iloc[-1]
+    price = float(last["close"])
+    direction_votes = []
+    reasons = []
+    # Ten-minute displacement relative to the current market reference/strike.
+    ret10 = float(df["close"].pct_change(10).iloc[-1] * 100) if len(df) >= 11 else 0.0
+    if ret10 > 0.025:
+        direction_votes.append(1); reasons.append(f"10m displacement bullish ({ret10:+.3f}%)")
+    elif ret10 < -0.025:
+        direction_votes.append(-1); reasons.append(f"10m displacement bearish ({ret10:+.3f}%)")
+    else:
+        reasons.append(f"10m displacement muted ({ret10:+.3f}%)")
+
+    # Reduced volatility in the final five minutes, measured against the prior five.
+    tail = df.tail(10)
+    vol_recent = float(tail["close"].pct_change().tail(5).std() or 0.0)
+    vol_prior = float(tail["close"].pct_change().iloc[:5].std() or 0.0)
+    volatility_compressed = vol_prior > 0 and vol_recent < vol_prior * 0.8
+    if volatility_compressed:
+        reasons.append("Volatility compressed in the latest 5m")
+
+    # Kalshi YES quote as a crowd proxy; complement approximates NO when quote exists.
+    quote = None
+    quote_key = None
+    if market:
+        for key in ("yes_ask_dollars", "yes_bid_dollars", "yes_ask", "yes_bid"):
+            value = market.get(key)
+            if value is not None:
+                try:
+                    quote = float(value); quote_key = key; break
+                except (TypeError, ValueError):
+                    pass
+    if quote is not None:
+        # Dollar quote fields are already dollars; legacy integer fields are cents.
+        cents = quote * 100 if "dollars" in quote_key else quote
+        crowd_side = "UP" if cents >= 60 else ("DOWN" if cents <= 40 else "NEUTRAL")
+        if remaining_sec is not None and 0 < remaining_sec <= 300 and crowd_side != "NEUTRAL":
+            direction_votes.append(1 if crowd_side == "UP" else -1)
+            reasons.append(f"Crowd conviction: YES quote {cents:.1f}¢ in final 5m")
+        else:
+            reasons.append(f"YES quote {cents:.1f}¢; crowd threshold applies only in final 5m")
+    else:
+        cents = None
+        crowd_side = "UNAVAILABLE"
+        reasons.append("Crowd quote unavailable")
+
+    # Candle volume spike is explicitly not treated as verified trader-level whale activity.
+    volume_ratio = float(last.get("volume_ratio", np.nan))
+    whale_alert = bool(pd.notna(volume_ratio) and volume_ratio >= 2.0)
+    whale_detail = (f"Candle volume {volume_ratio:.2f}x baseline (proxy only; trader identities/large fills unverified)"
+                    if whale_alert else "No candle-volume spike; trade-level whale feed not connected")
+
+    flip_risk = "LOW"
+    flip_reason = "No strong reversal signal"
+    if reversal_state != "NONE" or (len(direction_votes) >= 2 and direction_votes[-1] != direction_votes[0]):
+        flip_risk = "HIGH" if reversal_strength >= 3 else "MEDIUM"
+        flip_reason = reversal_state.replace("REVERSAL_", "Reversal ") if reversal_state != "NONE" else "Conflicting crowd and price-action signals"
+    elif len(direction_votes) >= 2 and direction_votes.count(1) != len(direction_votes):
+        flip_risk = "MEDIUM"
+        flip_reason = "Signals are not aligned"
+
+    vote_sum = sum(direction_votes)
+    direction = "UP" if vote_sum > 0 else "DOWN" if vote_sum < 0 else "NO CLEAR EDGE"
+    alignment = abs(vote_sum) / max(1, len(direction_votes))
+    confidence = int(np.clip(50 + 35 * alignment + (5 if volatility_compressed else 0) - (15 if flip_risk == "HIGH" else 7 if flip_risk == "MEDIUM" else 0) - (5 if whale_alert else 0), 0, 95))
+    qualified = direction in ("UP", "DOWN") and confidence >= 80 and flip_risk == "LOW" and not whale_alert
+    return {"price": price, "direction": direction, "confidence": confidence, "crowd_cents": cents,
+            "whale_alert": whale_alert, "whale_detail": whale_detail, "flip_risk": flip_risk,
+            "flip_reason": flip_reason, "qualified": qualified, "reasons": reasons,
+            "volatility_compressed": volatility_compressed}
+
 # ---------------------------------------------------------------------------
 # Adaptive Prediction Engine (Uses Learned Weights, Time & Pattern Stats)
 # ---------------------------------------------------------------------------
@@ -602,56 +675,8 @@ st.markdown(
     """,
     unsafe_allow_html=True,
 )
-st.title("₿ BTC 15-Minute Kalshi Signal Bot")
-st.caption("BTC 15-minute predictions • Kalshi execution is opt-in • Split Coinbase/Kraken feeds")
-
-def get_secret(name, default=""):
-    try:
-        return st.secrets.get(name, default)
-    except Exception:
-        return os.getenv(name, default)
-
-kalshi_key_id = get_secret("KALSHI_API_KEY_ID")
-kalshi_private_key = get_secret("KALSHI_PRIVATE_KEY")
-kalshi_base_url = get_secret("KALSHI_BASE_URL", "https://external-api.kalshi.com/trade-api/v2")
-_default_read_url = ("https://external-api-read.demo.kalshi.co/trade-api/v2" if "demo" in kalshi_base_url
-                     else "https://external-api-read.kalshi.com/trade-api/v2")
-kalshi_read_base_url = get_secret("KALSHI_READ_BASE_URL", _default_read_url)
-KALSHI = kalshi_read_base_url
-database_url = get_secret("KRAKENVADER_DATABASE_URL")
-trading_store = None
-trading_state = {"trades": {}, "attempted": [], "realized": {}, "emergency_shutdown": False}
-if database_url:
-    try:
-        trading_store = TradingStore(database_url)
-        trading_state = trading_store.load()
-    except Exception as store_error:
-        st.sidebar.error(f"Durable trading journal unavailable: {store_error}")
-st.sidebar.markdown("---")
-st.sidebar.subheader("Kalshi Buy-Low / Sell-High")
-st.sidebar.caption("Fixed safeguards: max entry 40¢ • take profit +8¢ • stop −5¢ from actual average fill • 1 contract • daily realized-loss limit $10 • minimum signal score 70/100")
-live_trading = st.sidebar.checkbox("ENABLE LIVE TRADING", value=False,
-    help="OFF by default. Requires fresh Kalshi credentials and a persistent Postgres journal.")
-if st.sidebar.button("EMERGENCY SHUTDOWN", type="primary"):
-    if trading_store:
-        trading_store.emergency_stop()
-        trading_state = trading_store.load()
-        st.sidebar.error("Emergency shutdown latched. New entries are blocked; open bot positions will be sent through exit handling on the next refresh.")
-    else:
-        st.sidebar.error("Cannot persist shutdown flag: configure KRAKENVADER_DATABASE_URL first.")
-if trading_state.get("emergency_shutdown"):
-    st.sidebar.error("EMERGENCY SHUTDOWN IS LATCHED")
-    if st.sidebar.button("Acknowledge / clear shutdown latch"):
-        trading_store.clear_emergency_stop()
-        trading_state = trading_store.load()
-if live_trading and (not kalshi_key_id or not kalshi_private_key):
-    st.sidebar.error("Add KALSHI_API_KEY_ID and KALSHI_PRIVATE_KEY in Streamlit Secrets.")
-if live_trading and not trading_store:
-    st.sidebar.error("Live trading is blocked until KRAKENVADER_DATABASE_URL points to persistent Postgres storage.")
-if live_trading and kalshi_key_id and kalshi_private_key and trading_store and not trading_state.get("emergency_shutdown"):
-    st.sidebar.warning("LIVE ORDERS ENABLED — real money at risk.")
-else:
-    st.sidebar.info("Trading disabled or safety lock active. Signals and dashboard remain active.")
+st.title("₿ KrakenVader — BTC 15-Minute Signal Dashboard")
+st.caption("READ-ONLY MODE • No API keys, order placement, trading controls, or live execution • Signal scoring and learning only")
 
 refresh = st.sidebar.slider("Refresh interval (seconds)", 3, 30, 8)
 st.sidebar.markdown("---")
@@ -711,30 +736,6 @@ try:
     close_dt = get_market_close_dt(market)
     blended_price = (cb_price + kr_price) / 2
     now_utc = datetime.now(timezone.utc)
-    kalshi_client = None
-    if kalshi_key_id and kalshi_private_key:
-        try:
-            kalshi_client = KalshiClient(kalshi_key_id, kalshi_private_key, kalshi_base_url,
-                                         read_base_url=kalshi_read_base_url)
-        except Exception as auth_setup_error:
-            st.sidebar.error(f"Kalshi key configuration error: {auth_setup_error}")
-
-    # Refresh-driven trade manager. It continues managing positions when the entry
-    # checkbox is turned OFF; only new entries are disabled by that checkbox.
-    if trading_store and kalshi_client:
-        for managed_ticker, trade in list(trading_state.get("trades", {}).items()):
-            if trade.get("status") in ("CLOSED", "NO_FILL", "ENTRY_ERROR", "SKIPPED_LOW_SCORE"):
-                continue
-            try:
-                fresh_market = fetch_kalshi_market_by_ticker(managed_ticker)
-                stored_close = pd.to_datetime(trade.get("close_time"), utc=True, errors="coerce")
-                updated = manage_trade(kalshi_client, trading_state, managed_ticker, fresh_market,
-                                       stored_close.to_pydatetime() if pd.notna(stored_close) else None,
-                                       persist=trading_store.save)
-                trading_state["trades"][managed_ticker] = updated
-                trading_store.save(trading_state)
-            except Exception as manager_error:
-                st.error(f"Trade manager/reconciliation error for {managed_ticker}: {manager_error}")
 
     # Settle any previously locked predictions whose windows have closed
     state = resolve_pending_predictions(state, blended_price, now_utc)
@@ -757,6 +758,10 @@ try:
     # Always run live flip indicator on its independent API feed
     reversal_state, reversal_strength, reversal_reasons = detect_reversal(
         flip_df, flip_price, strike
+    )
+
+    advanced = advanced_market_assessment(
+        pred_df, market, time_remaining_sec, reversal_state, reversal_strength
     )
 
     # Check if this market already has a LOCKED prediction
@@ -800,28 +805,22 @@ try:
             save_state(state)
             is_locked_now = True
 
-            # One durable attempt per ticker. A timed-out submission is never blindly retried.
-            locked_rec["trade"] = {"status": "SIGNAL_ONLY"}
-            if live_trading and kalshi_client and trading_store and not trading_state.get("emergency_shutdown"):
-                try:
-                    trade_result = start_entry(kalshi_client, trading_state, market, direction,
-                                               float(confidence), close_dt)
-                    if trade_result.get("status") == "ENTRY_SUBMITTING":
-                        trading_store.save(trading_state)  # persist before network write
-                        try:
-                            trade_result = submit_prepared_entry(kalshi_client, trading_state, ticker)
-                        except Exception as submit_error:
-                            trade_result["status"] = "ENTRY_RECONCILIATION_REQUIRED"
-                            trade_result["error"] = str(submit_error)
-                        trading_store.save(trading_state)
-                    locked_rec["trade"] = trade_result
-                except Exception as trade_error:
-                    locked_rec["trade"] = {"status": "ENTRY_ERROR", "error": str(trade_error)}
-                    st.error(f"Kalshi entry blocked/failed: {trade_error}")
-            elif live_trading and not trading_store:
-                locked_rec["trade"] = {"status": "BLOCKED_NO_DURABLE_STORE"}
-            state["locked_predictions"][ticker] = locked_rec
-            save_state(state)
+    # Read-only strategy assessment
+    st.divider()
+    st.subheader("Advanced market assessment — read only")
+    a1, a2, a3, a4 = st.columns(4)
+    a1.metric("Strategy confidence", f"{advanced['confidence']}/100")
+    a2.metric("Strategy direction", advanced["direction"])
+    a3.metric("Whale alert", "YES — proxy" if advanced["whale_alert"] else "NO")
+    a4.metric("Flip risk", advanced["flip_risk"])
+    st.write(f"**Market:** BTC 15-minute · `{ticker or 'Unavailable'}`")
+    st.write(f"**Current spot:** ${advanced['price']:,.2f}")
+    st.write(f"**Trade qualification:** {'PASS (signal only; no execution)' if advanced['qualified'] else 'FAIL / WAIT'} — requires ≥80 confidence, low flip risk, and no volume-spike alert.")
+    st.write(f"**Whale details:** {advanced['whale_detail']}")
+    st.write(f"**Flip risk reason:** {advanced['flip_reason']}")
+    for assessment_reason in advanced["reasons"]:
+        st.caption("• " + assessment_reason)
+    st.info("Whale detection is limited to a 2× candle-volume anomaly proxy. This version does not claim to identify large individual trades or coordinated trader entries.")
 
     # Top metrics row
     c1, c2, c3, c4 = st.columns(4)
@@ -899,23 +898,6 @@ try:
             if yes_ask is not None: st.write(f"**YES ask:** {yes_ask}")
         else:
             st.warning("No open KXBTC15M market was returned. Check the series availability on Kalshi.")
-
-    # Execution status
-    st.divider()
-    st.subheader("Kalshi execution status")
-    if trading_store:
-        daily_loss = realized_loss_today(trading_state)
-        st.metric("Today's realized losses (gross, fees excluded)", f"${abs(min(0.0, daily_loss)):.2f} / $10.00")
-        st.caption("Live execution requires the dashboard to keep refreshing. The Postgres journal survives Streamlit restarts; learning history JSON does not.")
-        if ticker in trading_state.get("trades", {}):
-            st.json(trading_state["trades"][ticker])
-        elif locked_rec and locked_rec.get("trade"):
-            st.json(locked_rec["trade"])
-    elif locked_rec and locked_rec.get("trade"):
-        st.json(locked_rec["trade"])
-        st.caption("Configure Postgres before enabling live execution.")
-    else:
-        st.caption("No trade has been attempted for the current market lock.")
 
     # Win / Loss & Adaptive Learning Dashboard
     st.divider()

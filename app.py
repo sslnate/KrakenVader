@@ -36,7 +36,7 @@ st.markdown("""
 <style>
 .block-container {padding-top: 1.2rem; padding-bottom: 2rem;}
 .metric-card {background: rgba(128,128,128,.10); padding: 14px; border-radius: 12px;}
-.small-muted {color: #888; font-size: .85rem;}
+.small-muted {color: #888; font-size: .85rem;}\n[data-testid="stImage"] img {border-radius: 14px; box-shadow: 0 0 22px rgba(0, 210, 255, .22); border: 1px solid rgba(0, 210, 255, .28);}
 </style>
 """, unsafe_allow_html=True)
 
@@ -666,15 +666,26 @@ def resolve_pending_predictions(state, current_blended_price: float, now_utc: da
 # ---------------------------------------------------------------------------
 state = load_state()
 
-st.markdown(
-    """
-    <div style="text-align: left; margin-bottom: 0.25rem;">
-        <div style="color: #FFD700; font-size: clamp(2rem, 6vw, 2.75rem); font-weight: 800; line-height: 1.1;">KrakenVader</div>
-        <div style="color: #cccccc; font-size: 1rem; margin-top: 0.15rem;">by - nate</div>
-    </div>
-    """,
-    unsafe_allow_html=True,
-)
+# Branded header: dashboard title on the left, supplied artwork in the previously
+# unused right-hand space. The image is bundled locally so deployment needs no
+# external image URL or API.
+header_text, header_art = st.columns([1.55, 1], vertical_alignment="center")
+with header_text:
+    st.markdown(
+        """
+        <div style="text-align: left; margin-bottom: 0.25rem;">
+            <div style="color: #FFD700; font-size: clamp(2rem, 6vw, 2.75rem); font-weight: 800; line-height: 1.1;">KrakenVader</div>
+            <div style="color: #cccccc; font-size: 1rem; margin-top: 0.15rem;">by - nate</div>
+        </div>
+        """,
+        unsafe_allow_html=True,
+    )
+with header_art:
+    st.image(
+        os.path.join("assets", "krakenvader_header.webp"),
+        use_container_width=True,
+        caption="",
+    )
 st.title("₿ KrakenVader — BTC 15-Minute Signal Dashboard")
 st.caption("READ-ONLY MODE • No API keys, order placement, trading controls, or live execution • Signal scoring and learning only")
 
